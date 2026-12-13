@@ -1,0 +1,6 @@
+[tools]
+shellcheck = "0.12.0"
+
+[tasks.lint]
+description = "Lint all shell scripts with ShellCheck"
+run = "shellcheck scripts/*.sh"
