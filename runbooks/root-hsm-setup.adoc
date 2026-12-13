@@ -1,0 +1,787 @@
+:showtitle:
+:toc: left
+:numbered:
+:icons: font
+
+= Set up the root HSM and create the root keys
+
+This runbook creates the AWS CloudHSM cluster that holds the Medea root keys. It also sets up the
+custodians and creates the keys. An HSM (hardware security module) is a device that stores keys and uses
+them inside the device. The custodians are the five people who together control the root keys.
+
+Do this runbook once, in a root session. A root session is a planned, recorded video call with all five
+custodians and one witness.
+
+The root keys are the Platform Key (PK), the Key Exchange Key (KEK), the Boot CA and the PCR key.
+After this runbook, each use of a root key needs approval from three custodians.
+
+Rehearse the full runbook in a separate AWS account first. The AWS documentation does not state
+these points, so the rehearsal must make sure that they are true:
+
+* `--attributes wrap=true` works with `key import pem`.
+* `quorum token-sign generate` accepts `--filter` together with the `key-management` service.
+* The approval of the admin who creates a user change token counts as one of the three. The AWS
+  documentation says that a user can approve their own request. If this is not true for admins, a user
+  change needs four custodians.
+* A signed-in user cannot register a new approval key in place of an existing one. If this works, a
+  password alone can replace a YubiKey, and each sign-in must also require the YubiKey.
+* `configure-cli -a` accepts the addresses of both HSMs.
+* The HSM accepts a password of 30 characters.
+* The HSM locks a user after five wrong passwords.
+* Three admins who reset the password of a custodian can also register a new approval key for that
+  custodian.
+* A cluster that you create from a backup keeps the quorum values. A quorum value is the number of
+  approvals that the HSM requires.
+
+== What you need
+
+* The scripts in the folder link:../scripts/[`scripts`] of this repository. Copy the folder to three places: the session
+  host, the read-only media of the offline computer, and the computer of each custodian. Use the
+  commit that the session script names. Compare the checksums of the files in the call. The examples
+  run the scripts from the folder `scripts` in the current folder.
+* An AWS account that contains only the PKI, with a VPC that has private subnets in two
+  Availability Zones.
+* A session host: a temporary Amazon Linux 2023 server in that VPC. The custodians share one
+  terminal on it. It has the AWS CLI, `openssl` 3 and `jq`.
+* An operator computer: the online computer of the custodian who operates the offline computer. Files
+  travel between the USB drive and the session host through it.
+* An offline computer with `openssl` 3 and `gpg` for step 2. Wipe the computer before and after use.
+  Follow xref:escrow-copy.adoc#offline-rules[How to connect the offline computer].
+* For each custodian: a PGP key. Before the session, each custodian sends the public key as
+  `custodian<number>.asc` to the operator.
+* For each custodian: a computer with `ykman`, `pkcs11-tool`, `openssl` and `xxd`. It also has the YubiKey
+  PKCS #11 library, `libykcs11.so`, from the package `yubico-piv-tool`.
+* For each custodian: three YubiKeys with the labels "session", "admin" and "backup". The backup YubiKey
+  is only for the escrow copy.
+
+== Users in the HSM
+
+Each custodian has two users, and each of these users has an approval key. An approval key is a key on a
+YubiKey that signs an approval.
+
+[cols="1,1,3"]
+|===
+| User | Role | Purpose
+
+| `admin1` to `admin5`
+| admin
+| One for each custodian. Admins manage users. They cannot use keys. The approval key is on the admin
+  YubiKey.
+
+| `custodian1` to `custodian5`
+| crypto-user
+| One for each custodian. They approve the use of the root keys. The approval key is on the session
+  YubiKey.
+
+| `root_owner`
+| crypto-user
+| It owns the root keys and starts each request. It has no approval key. Its password is a random value
+  that no custodian knows in full. See <<owner-password>>.
+|===
+
+[[owner-password]]
+=== The password of the owner
+
+The password of `root_owner` has 30 random characters, in ten parts of three characters. The characters
+are lowercase letters and digits, without `l`, `o`, `0` and `1`, because these look alike. A script creates
+the password on the offline computer in step 2. It never shows the password and never writes it to a file.
+It encrypts six of the ten parts for the PGP key of each custodian:
+
+[cols="1,2"]
+|===
+| Custodian | Parts that they know
+
+| 1
+| 1, 2, 3, 4, 5 and 6
+
+| 2
+| 1, 2, 3, 7, 8 and 9
+
+| 3
+| 1, 4, 5, 7, 8 and 10
+
+| 4
+| 2, 4, 6, 7, 9 and 10
+
+| 5
+| 3, 5, 6, 8, 9 and 10
+|===
+
+Three custodians know each part, and each group of three knows a different part. Any three custodians
+together thus know all ten parts, so any root session can sign in. No custodian knows the full password,
+and no two custodians together know it.
+
+Two custodians together do not know one part. That part has 32,768 possible values, and the HSM locks a
+user after five wrong passwords. If a sign-in of `root_owner` fails and you cannot explain it, stop the
+session.
+
+To sign in, the custodians type the parts in order at the hidden prompt. For each part, one custodian
+who knows it types it. Nobody types a space or presses Enter before the last part.
+
+Each custodian keeps their encrypted file and does not write the parts down. When a custodian leaves,
+create a new password in the same session that replaces their users.
+
+=== Why a separate user owns the keys
+
+CloudHSM does not delete a user who owns keys. A custodian who owns root keys therefore stays in the HSM
+for the life of those keys. With a separate owner, we can replace any custodian.
+
+[[two-keys]]
+=== Why each custodian has two approval keys
+
+The value that a custodian signs looks random. It does not show if the request is for a key or for a
+user change. A person who controls the session host can therefore show the value of a user change
+during a normal root session. If a custodian uses one approval key for both users, three honest
+approvals can give that person control of the HSM.
+
+With two keys, this attack fails, because the custodian signs with the session YubiKey and the HSM
+expects the admin key. These rules follow:
+
+* Store the admin YubiKey in a different place from the session YubiKey.
+* Never connect the admin YubiKey during a root session. This setup is the only exception.
+* Never register the same approval key for two users.
+
+== Step 1: Create the cluster
+
+Create the cluster. The mode cannot change later.
+
+----
+aws cloudhsmv2 create-cluster --hsm-type hsm2m.medium --mode FIPS \
+  --backup-retention-policy Type=DAYS,Value=379 \
+  --subnet-ids <subnet-1> <subnet-2>
+aws cloudhsmv2 describe-clusters --filters clusterIds=<cluster-id> \
+  --query 'Clusters[].State' --output text
+----
+
+When the state is `UNINITIALIZED`, create one HSM. Do not create a second one yet.
+
+----
+aws cloudhsmv2 create-hsm --cluster-id <cluster-id> --availability-zone <zone-1>
+----
+
+Attach the security group `cloudhsm-cluster-<cluster-id>-sg` to the session host. It opens TCP ports
+2223 to 2225 to the HSM.
+
+== Step 2: Initialize the cluster
+
+The CLI uses a certificate from us to make sure that it talks to our HSM. Get the certificate request
+of the cluster:
+
+----
+aws cloudhsmv2 describe-clusters --filters clusterIds=<cluster-id> --output text \
+  --query 'Clusters[].Certificates.ClusterCsr' > cluster.csr
+----
+
+Before you sign the request, follow the AWS guide
+https://docs.aws.amazon.com/cloudhsm/latest/userguide/verify-hsm-identity.html[Verify the identity of the HSM].
+That procedure proves that the request comes from genuine hardware. It is possible only before
+initialization.
+
+Wipe the offline computer as in xref:escrow-copy.adoc#wipe[How to wipe the offline computer]. Start it
+again from the read-only media. Work in memory, so that the key does not reach an internal drive:
+
+----
+swapoff -a
+mkdir -m 700 /dev/shm/cluster && cd /dev/shm/cluster
+umask 077
+----
+
+Copy `cluster.csr` and the `scripts` folder from the USB drive to this folder. Run the script that
+creates a temporary key and signs the request:
+
+----
+scripts/cluster-cert.sh
+----
+
+The script must print `cluster.crt: OK`. Its last line is the fingerprint of the certificate. Every
+custodian writes it down.
+
+=== Create the password of the owner
+
+Do this on the offline computer, before you turn it off. Copy the five public PGP keys and the `scripts`
+folder from the USB drive to a new folder. Show the fingerprint of each key. Each custodian compares it
+with the fingerprint of their own key:
+
+----
+mkdir -m 700 /dev/shm/owner && cd /dev/shm/owner
+export GNUPGHOME=/dev/shm/owner/gnupg && mkdir -m 700 "$GNUPGHOME"
+for n in 1 2 3 4 5; do gpg --show-keys --with-fingerprint custodian$n.asc; done
+----
+
+Run the script that creates the password and encrypts six parts for each custodian. The password exists
+only in the memory of the script, and never in a file. The script shows nothing of it on the screen.
+
+----
+scripts/owner-password.sh
+----
+
+Make sure that the folder contains five `.gpg` files and no file with the password:
+
+----
+ls
+----
+
+Copy the five `.gpg` files to the USB drive. Send each custodian their own file. Each custodian decrypts
+the file on their own computer, out of view of the camera. Each custodian makes sure that it contains six
+parts:
+
+----
+gpg --decrypt owner-parts-1.gpg
+----
+
+=== Finish the work on the offline computer
+
+Copy the two `.crt` files to the USB drive. Do not keep `customerRootCA.key`. A person who has it can
+imitate our HSM. We do not need it again, because a cluster from a backup keeps its certificate.
+
+Turn off the offline computer. Then wipe it again. The wipe destroys the key and the password of the
+owner.
+
+Copy the two `.crt` files to the session host. Show the fingerprint there. Compare it with the value
+that the custodians wrote down:
+
+----
+openssl x509 -in customerRootCA.crt -noout -fingerprint -sha256
+----
+
+Then initialize the cluster:
+
+----
+aws cloudhsmv2 initialize-cluster --cluster-id <cluster-id> \
+  --signed-cert file://cluster.crt --trust-anchor file://customerRootCA.crt
+----
+
+Wait until the state is `INITIALIZED`.
+
+== Step 3: Install the CLI and activate the cluster
+
+Do this on the session host. Install the CloudHSM CLI, and give it the certificate and the address of
+the HSM:
+
+----
+wget https://s3.amazonaws.com/cloudhsmv2-software/CloudHsmClient/Amzn2023/cloudhsm-cli-latest.amzn2023.x86_64.rpm
+sudo yum install ./cloudhsm-cli-latest.amzn2023.x86_64.rpm
+sudo cp customerRootCA.crt /opt/cloudhsm/etc/
+sudo /opt/cloudhsm/bin/configure-cli -a <hsm-ip-address>
+----
+
+Make sure that `/opt/cloudhsm/etc/cloudhsm-cli.cfg` names `customerRootCA.crt`. Then start the CLI:
+
+----
+/opt/cloudhsm/bin/cloudhsm-cli interactive
+----
+
+Activate the cluster. The CLI asks for a password for the first user, `admin`. Never use the
+`--password` option. It puts the password in the shell history.
+
+----
+cluster activate
+----
+
+Leave the CLI with `quit`. Create a second HSM, so that each new key exists on two devices:
+
+----
+aws cloudhsmv2 create-hsm --cluster-id <cluster-id> --availability-zone <zone-2>
+----
+
+When the second HSM is active, give the CLI both addresses. Then start the CLI again. Make sure that
+it shows both HSMs:
+
+----
+sudo /opt/cloudhsm/bin/configure-cli -a <hsm-ip-address-1> <hsm-ip-address-2>
+----
+
+----
+cluster hsm-info
+----
+
+== Step 4: Create the users
+
+Sign in as `admin`. Then create the users. The CLI asks for each password two times. Use a temporary
+password, except for `root_owner`. For that user, the custodians type its password as in
+<<owner-password>>, both times.
+
+----
+login --username admin --role admin
+user create --username admin1 --role admin
+user create --username custodian1 --role crypto-user
+user create --username root_owner --role crypto-user
+logout
+----
+
+Repeat the second and third commands for the other four custodians.
+
+Each custodian then signs in with each of their two users and sets their own password:
+
+----
+login --username custodian1 --role crypto-user
+user change-password --username custodian1 --role crypto-user
+logout
+----
+
+Do not change the password of `root_owner`. It is the final one already.
+
+Remove the first user, so that only custodians are admins:
+
+----
+login --username admin1 --role admin
+user delete --username admin --role admin
+logout
+user list
+----
+
+[[register]]
+== Step 5: Register the approval keys
+
+[[yubikey-pin]]
+=== Prepare the YubiKeys
+
+A new YubiKey has a PIN, a PUK and a management key that everyone knows. The PUK is the code that
+unlocks a blocked PIN. Each custodian changes all three values on all three YubiKeys, before the session:
+
+----
+ykman piv access change-pin
+ykman piv access change-puk
+ykman piv access change-management-key --generate --protect
+----
+
+Use a different PIN for each YubiKey.
+
+=== Create and register the keys
+
+Each custodian creates one approval key on the session YubiKey and one on the admin YubiKey. A key
+cannot leave its device. Connect only one YubiKey at a time.
+
+----
+ykman piv keys generate --algorithm RSA2048 --pin-policy ALWAYS --touch-policy ALWAYS \
+  9c approval-public.pem
+ykman piv certificates generate --subject "CN=medea approval" 9c approval-public.pem
+openssl pkey -pubin -in approval-public.pem -outform DER | sha256sum
+----
+
+The last command shows the fingerprint of the key. Copy the file from the session YubiKey to the session
+host as `custodian1-public.pem`. Copy the file from the admin YubiKey as `admin1-public.pem`. The
+custodian reads both fingerprints aloud. The operator compares them on the session host. All ten
+fingerprints must be different.
+
+Create a registration token for each user:
+
+----
+login --username custodian1 --role crypto-user
+quorum token-sign generate --service registration --token custodian1.reg
+----
+
+In a second terminal on the session host, show the value that the custodian must sign:
+
+----
+jq -r '.tokens[0].unsigned' custodian1.reg
+----
+
+The custodian signs the value as in <<sign-value>>, with the YubiKey that belongs to this user. Add the
+result to the file:
+
+----
+scripts/add-approval.sh --registration custodian1.reg '<approval>'
+----
+
+Then register the key in the CLI:
+
+----
+user change-quorum token-sign register --public-key custodian1-public.pem --signed-token custodian1.reg
+logout
+----
+
+Do this for all ten custodian users: `admin1` to `admin5` and `custodian1` to `custodian5`. Do not
+register a key for `root_owner`. Then run `user list`. Make sure that each of the ten users has an
+enabled `token-sign` quorum.
+
+== Step 6: Require three approvals for user changes
+
+Without this step, one admin can reset the passwords of the custodians and take over their users. Sign
+in as an admin and set both quorum values to 3:
+
+----
+login --username admin1 --role admin
+quorum token-sign set-quorum-value --service user --value 3
+quorum token-sign set-quorum-value --service quorum --value 3
+quorum token-sign list-quorum-values
+logout
+----
+
+The last list must show the value 3 for `user` and for `quorum`. From now on, each user change needs
+three approvals, as in <<user-change>>.
+
+== Step 7: Make sure that nobody replaced a user
+
+Until the end of step 6, one admin was able to change every user. This step finds such a change before
+the root keys exist. The HSM does not show the registered approval keys, so each custodian must use
+their own keys. If one of these tests fails, delete the cluster and start again from step 1.
+
+First, each custodian signs in with both of their users and their own password, and signs out again. Three
+custodians then sign in as `root_owner` with its password, and sign out again. Do this two times: first
+custodians 1, 2 and 3, then custodians 3, 4 and 5.
+
+Then use every admin approval key. Create a temporary user as in <<user-change>>. `admin1` makes the
+request, and `admin2`, `admin3` and `admin4` approve it:
+
+----
+user create --username check_user --role crypto-user --approval user.token
+----
+
+Delete the user again. `admin2` makes the request, and `admin1`, `admin3` and `admin5` approve it:
+
+----
+user delete --username check_user --role crypto-user --approval user.token
+----
+
+Every custodian now puts the admin YubiKey away. The other steps do not need it.
+
+Then use every session approval key. Sign in as `root_owner` and create a temporary key:
+
+----
+key generate-asymmetric-pair rsa --public-label check-public --private-label check --modulus-size-bits 2048 --public-exponent 65537 --public-attributes verify=true --private-attributes sign=true --share-crypto-users custodian1 custodian2 custodian3 custodian4 custodian5 --manage-private-key-quorum-value 3 --use-private-key-quorum-value 3
+----
+
+Sign with this key two times. Use a new `key-usage` token each time, as in <<approve>>. The first time,
+`custodian1`, `custodian2` and `custodian3` approve. The second time, `custodian3`, `custodian4` and
+`custodian5` approve. Both signatures must succeed:
+
+----
+crypto sign rsa-pkcs --key-filter attr.label=check --hash-function sha256 --data YWJjMTIz --approval check.token
+----
+
+Delete the temporary key and sign out:
+
+----
+key delete --filter attr.label=check
+key delete --filter attr.label=check-public
+logout
+----
+
+Record the list of users in a second terminal on the session host:
+
+----
+/opt/cloudhsm/bin/cloudhsm-cli user list > users-raw.json
+jq -S '[.data.users[] | {username, role, quorum}] | sort_by(.role, .username)' users-raw.json > users.json
+jq -r '.[] | .role + " " + .username' users.json
+----
+
+The list must show only the five admins, the five custodians, `root_owner` and the internal AWS user
+`app_user`. At the start of every later session, create this file again and compare it with the published
+file. A difference means that a person changed a user.
+
+== Step 8: Create the root keys
+
+Sign in as the owner:
+
+----
+login --username root_owner --role crypto-user
+----
+
+Create each key pair with the values from this table:
+
+[cols="1,1,1"]
+|===
+| Private label | Public label | Size in bits
+
+| `pk`
+| `pk-public`
+| 4096
+
+| `kek`
+| `kek-public`
+| 4096
+
+| `boot-ca`
+| `boot-ca-public`
+| 4096
+
+| `pcr`
+| `pcr-public`
+| 2048
+|===
+
+----
+key generate-asymmetric-pair rsa --public-label <public-label> --private-label <label> --modulus-size-bits <size> --public-exponent 65537 --public-attributes verify=true --private-attributes sign=true extractable=true --share-crypto-users custodian1 custodian2 custodian3 custodian4 custodian5 --manage-private-key-quorum-value 3 --use-private-key-quorum-value 3
+key generate-file --encoding pem --path <label>-public.pem --filter attr.label=<public-label>
+----
+
+The keys are extractable because the escrow copy and the KMS need an encrypted export. Each export
+needs three approvals.
+
+Show the attributes of each private key:
+
+----
+key list --filter attr.label=<label> --verbose
+----
+
+The output must show `root_owner` as the only owner, and the five custodians as shared users. It must
+also show the value 3 for `manage-key-quorum-value` and for `use-key-quorum-value`.
+
+Make sure that the HSM refuses a signature without approval. This command must fail:
+
+----
+crypto sign rsa-pkcs --key-filter attr.label=pk --hash-function sha256 --data YWJjMTIz
+----
+
+Record the fingerprint of each public key. The fingerprints go into the trust manifest.
+
+----
+for k in pk kek boot-ca pcr; do
+  echo "$k $(openssl pkey -pubin -in $k-public.pem -outform DER | sha256sum)"
+done
+----
+
+[[approve]]
+== How to approve the use of a key
+
+Each signature and each export needs its own token with three approvals. Choose the service first. Use
+`key-usage` for a signature, and `key-management` for an export.
+
+The owner creates the token for one key:
+
+----
+quorum token-sign generate --service <service> --filter attr.label=<label> --token <label>.token
+----
+
+In a second terminal on the session host, show the value that the custodians must sign:
+
+----
+jq -r .token <label>.token
+----
+
+WARNING: Each custodian must see the exact command on the shared screen before they approve. Each
+custodian must also see the result before the next request starts. If a result is missing, stop the
+session. The token does not contain the data that the HSM signs.
+
+Three custodians sign this value as in <<sign-value>>. The operator adds each approval to the file:
+
+----
+scripts/add-approval.sh <label>.token custodian1 crypto-user '<approval>'
+----
+
+A token works for one use, in the session that created it. By default, it expires after ten minutes.
+Do not sign out between the request and the use.
+
+[[sign-value]]
+=== How a custodian signs a value
+
+The custodian does this on their own computer. Connect the session YubiKey for the use of a key, or the
+admin YubiKey for a user change. Never connect both.
+
+WARNING: Do not set the variable `APPROVAL_PIN` in a real session. It gives the PIN to the script for a
+rehearsal, and other processes on the computer can read it.
+
+----
+scripts/sign-approval.sh '<value>' <path-to-libykcs11.so>
+----
+
+`<value>` is the value that the operator shows on the session host. The second argument is the path to
+the YubiKey PKCS #11 library. The path is different for each operating system. On Linux, this command
+finds it:
+
+----
+find /usr -name 'libykcs11.so*'
+----
+
+You can also set the path one time in the variable `YKCS11_MODULE`, and then give only the value.
+
+The script asks for the PIN, and the YubiKey waits for a touch. The last line of the output is the
+approval. Send it to the operator.
+
+The script does these steps:
+
+. It decodes the value, and stops if the result is not a SHA-256 hash of 32 bytes.
+. It puts the DigestInfo prefix for SHA-256 before the hash. DigestInfo is the structure that a PKCS #1
+  v1.5 signature covers. The HSM calculated the hash, so the script adds the prefix itself.
+. It signs the result with the key in PIV slot 9c of the YubiKey. The key never leaves the YubiKey.
+. It shows the signature in base64. This is the approval.
+
+If the script reports that the value is not a hash of 32 bytes, the copy is incomplete. Copy the value
+again from the session host.
+
+[[user-change]]
+== How to change a user
+
+After this setup, change users only in a separate session, never in a root session. The board must first
+publish a decision that names the user and the change. Each custodian brings only the admin YubiKey.
+
+One admin signs in and creates the token:
+
+----
+login --username admin1 --role admin
+quorum token-sign generate --service user --token user.token
+----
+
+In a second terminal on the session host, show the value that the admins must sign:
+
+----
+jq -r .token user.token
+----
+
+WARNING: Each custodian must see the exact command on the shared screen before they approve. Each
+custodian must also see the result directly after the command. The token does not contain the name of the
+user or the type of change.
+
+Three other admins sign this value as in <<sign-value>>, with the admin YubiKey. The operator adds each
+approval to the file:
+
+----
+scripts/add-approval.sh user.token admin2 admin '<approval>'
+----
+
+The admin who created the token runs the change with `--approval user.token`, in the same CLI session.
+Then publish the new `users.json`.
+
+== Step 9: Create the root certificates
+
+Firmware needs the PK, the KEK and the Boot CA as certificates. Approval tokens work only in the
+CloudHSM CLI, so `openssl` cannot use the HSM itself. Instead, `openssl` prepares each certificate
+with a placeholder key, and the HSM then supplies the real signature.
+
+Do this for `pk`, `kek` and `boot-ca`. Use the names `Medea Platform Key`, `Medea Key Exchange Key` and
+`Medea Boot CA`.
+
+----
+scripts/root-cert-prepare.sh <label> '<name>'
+----
+
+The script creates `<label>.tbs`, the data that the HSM signs. `openssl` warns that the signature key and
+the public key do not match. This warning is normal, because the placeholder key made the signature.
+
+Approve one `key-usage` token for the key as in <<approve>>. Then sign:
+
+----
+crypto sign rsa-pkcs --key-filter attr.label=<label> --hash-function sha256 --data-type raw --data-path <label>.tbs --approval <label>.token
+----
+
+Put the `signature` value from the output into the certificate:
+
+----
+scripts/root-cert-finish.sh <label> '<signature>'
+----
+
+The script must print `<label>.crt: OK`.
+
+== Step 10: Copy the PCR key into AWS KMS
+
+The release systems use the PCR key from AWS KMS. Create an empty KMS key for it:
+
+----
+aws kms create-key --origin EXTERNAL --key-spec RSA_2048 --key-usage SIGN_VERIFY \
+  --description "Medea PCR key"
+aws kms get-parameters-for-import --key-id <kms-key-id> \
+  --wrapping-algorithm RSA_AES_KEY_WRAP_SHA_256 --wrapping-key-spec RSA_4096 > import.json
+jq -r .PublicKey import.json | base64 -d > kms-wrap.der
+jq -r .ImportToken import.json | base64 -d > import-token.bin
+openssl pkey -pubin -inform DER -in kms-wrap.der -out kms-wrap.pem
+----
+
+The import token is valid for 24 hours. Every custodian must see this step, because a person who
+replaces `kms-wrap.pem` can read the PCR key.
+
+Import the wrapping key into the HSM as `root_owner`. Write down its `key-reference` from the output:
+
+----
+key import pem --path kms-wrap.pem --label kms-wrap --key-type-class rsa-public --attributes wrap=true
+----
+
+Approve one `key-management` token for `pcr` as in <<approve>>. Then export the key:
+
+----
+key wrap rsa-aes --payload-filter attr.label=pcr --wrapping-filter attr.label=kms-wrap --hash-function sha256 --mgf mgf1-sha256 --payload-approval pcr.token --path pcr-for-kms.bin
+----
+
+Make sure that `wrapping-key-reference` in the output is the value that you wrote down. If it differs,
+stop the session, because another key encrypted the PCR key. Then delete the wrapping key:
+
+----
+key delete --filter attr.label=kms-wrap
+----
+
+Import the PCR key into KMS:
+
+----
+aws kms import-key-material --key-id <kms-key-id> \
+  --encrypted-key-material fileb://pcr-for-kms.bin --import-token fileb://import-token.bin \
+  --expiration-model KEY_MATERIAL_DOES_NOT_EXPIRE
+----
+
+The two fingerprints must match:
+
+----
+aws kms get-public-key --key-id <kms-key-id> --query PublicKey --output text | base64 -d | sha256sum
+openssl pkey -pubin -in pcr-public.pem -outform DER | sha256sum
+----
+
+Delete `pcr-for-kms.bin`.
+
+== Step 11: Create the escrow copy
+
+Follow xref:escrow-copy.adoc[Create and restore the escrow copy] now, in the same session.
+
+== Step 12: Keep a backup and delete the HSMs
+
+AWS charges for each hour that an HSM exists. The removal of an HSM from an active cluster also
+creates a backup. Delete the HSMs one at a time:
+
+----
+aws cloudhsmv2 delete-hsm --cluster-id <cluster-id> --hsm-id <hsm-id>
+aws cloudhsmv2 describe-backups --filters clusterIds=<cluster-id>
+----
+
+Wait until a new backup has the state `READY`. Its creation time must be later than the last key.
+Then turn off its expiry:
+
+----
+aws cloudhsmv2 modify-backup-attributes --backup-id <backup-id> --never-expires
+----
+
+Make sure that the backup restores before you delete the last HSM:
+
+----
+aws cloudhsmv2 create-cluster --hsm-type hsm2m.medium --mode FIPS \
+  --source-backup-id <backup-id> --subnet-ids <subnet-1> <subnet-2>
+aws cloudhsmv2 create-hsm --cluster-id <new-cluster-id> --availability-zone <zone-1>
+----
+
+Connect the CLI to the new HSM with `configure-cli`. Make sure that all users and keys exist, and that
+the quorum values are still 3. Then delete these items in this order:
+
+. The HSM of the new cluster.
+. The new cluster itself, with `aws cloudhsmv2 delete-cluster`.
+. The last HSM of the original cluster.
+
+The last deletion creates one more backup. Turn off its expiry too. Then copy it to a second region:
+
+----
+aws cloudhsmv2 copy-backup-to-region --destination-region <region> --backup-id <backup-id>
+----
+
+The test cluster also created backups. Delete them, so that only backups of the original cluster remain:
+
+----
+aws cloudhsmv2 describe-backups --filters clusterIds=<new-cluster-id>
+aws cloudhsmv2 delete-backup --backup-id <backup-id>
+----
+
+After each later session that changes keys or users, turn off the expiry of the new backup too.
+
+== Step 13: Publish the results
+
+Publish these items:
+
+* The session recording and the script.
+* The three root certificates and the fingerprints of the four public keys.
+* The list of HSM users, `users.json`.
+* A new version of the trust manifest, with the signatures of three custodians.
+
+Delete the session host.
+
+== What this runbook does not cover
+
+* The boot signing keys in AWS KMS and their certificates from the Boot CA.
+* The signed firmware key files `PK.auth`, `KEK.auth` and `db.auth`.
+* The replacement of a custodian.
+* The keys with which the custodians sign the trust manifest.
+* The protection of the session host. A person who controls it can misuse an approved request.
